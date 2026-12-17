@@ -84,6 +84,10 @@ public class OutboxEvent {
         this.publishedAt = Instant.now();
     }
 
+    public void markFailed() {
+        this.status = OutboxEventStatus.FAILED;
+    }
+
     private static String toJson(Map<String, Object> payload, ObjectMapper objectMapper) {
         try {
             return objectMapper.writeValueAsString(payload);

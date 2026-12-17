@@ -123,6 +123,11 @@ public abstract class BaseIntegrationTest {
         return "/pix/transfers/" + transferId;
     }
 
+    protected String paymentBalanceUrl(String accountId) {
+        return "http://" + paymentService.getHost() + ":" + paymentService.getMappedPort(8082)
+                + "/accounts/" + accountId + "/balance";
+    }
+
     protected String postTransfer(String idempotencyKey, String amount) {
         String payload = """
                 {
@@ -177,7 +182,7 @@ public abstract class BaseIntegrationTest {
     }
 
     private void resetPaymentDatabase() {
-        paymentJdbc.execute("TRUNCATE TABLE processed_messages, outbox_events, ledger_entries, transfer_requests RESTART IDENTITY CASCADE");
+        paymentJdbc.execute("TRUNCATE TABLE ledger_reconciliation_divergences, ledger_reconciliation_runs, processed_messages, outbox_events, ledger_entries, transfer_requests RESTART IDENTITY CASCADE");
         paymentJdbc.update(
                 "INSERT INTO accounts (id, owner_name, status, currency, created_at) VALUES (?::uuid, ?, ?, ?, now()) ON CONFLICT (id) DO NOTHING",
                 "11111111-1111-1111-1111-111111111111", "Alice Payer", "ACTIVE", "BRL"

@@ -16,6 +16,7 @@ import com.pixbanking.account.domain.repository.OutboxEventRepository;
 import com.pixbanking.account.domain.repository.TransferRequestRepository;
 import com.pixbanking.account.dto.CreateTransferRequest;
 import com.pixbanking.account.dto.TransferCreatedResponse;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -38,23 +39,27 @@ public class TransferRequestService {
     private final OutboxEventRepository outboxEventRepository;
     private final IdempotencyRecordRepository idempotencyRecordRepository;
     private final ObjectMapper objectMapper;
+    private final MeterRegistry meterRegistry;
 
     public TransferRequestService(
             AccountRepository accountRepository,
             TransferRequestRepository transferRequestRepository,
             OutboxEventRepository outboxEventRepository,
             IdempotencyRecordRepository idempotencyRecordRepository,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            MeterRegistry meterRegistry
     ) {
         this.accountRepository = accountRepository;
         this.transferRequestRepository = transferRequestRepository;
         this.outboxEventRepository = outboxEventRepository;
         this.idempotencyRecordRepository = idempotencyRecordRepository;
         this.objectMapper = objectMapper;
+        this.meterRegistry = meterRegistry;
     }
 
     @Transactional
     public TransferCreatedResponse createTransferRequest(String idempotencyKey, CreateTransferRequest request) {
+        validateIdempotencyKey(idempotencyKey);
         Account account = accountRepository.findById(request.sourceAccountId())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Source account not found"));
 
@@ -75,16 +80,24 @@ public class TransferRequestService {
                 normalizedAmount,
                 normalizedCurrency
         ));
+
+        // Serialize the check-and-create sequence for this account/key. A
+        // concurrent replay waits for the first transaction, then observes
+        // its committed idempotency record instead of racing the unique key.
+        idempotencyRecordRepository.acquireIdempotencyLock(request.sourceAccountId() + ":" + idempotencyKey);
+
         IdempotencyRecord existingRecord = idempotencyRecordRepository
                 .findByAccountIdAndIdempotencyKey(request.sourceAccountId(), idempotencyKey)
                 .orElse(null);
 
         if (existingRecord != null) {
             if (!existingRecord.getRequestHash().equals(requestHash)) {
+                meterRegistry.counter("ledgerbank.transfer.requests", "outcome", "conflict").increment();
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "Idempotency key already used with a different payload");
             }
             TransferRequest existingTransfer = transferRequestRepository.findById(existingRecord.getTransferRequestId())
                     .orElseThrow(() -> new IllegalStateException("Transfer linked to idempotency key was not found"));
+            meterRegistry.counter("ledgerbank.transfer.requests", "outcome", "replayed").increment();
             return toResponse(existingTransfer);
         }
 
@@ -139,7 +152,17 @@ public class TransferRequestService {
                 now
         ));
 
+        meterRegistry.counter("ledgerbank.transfer.requests", "outcome", "created").increment();
         return response;
+    }
+
+    private void validateIdempotencyKey(String idempotencyKey) {
+        if (idempotencyKey == null || idempotencyKey.isBlank() || idempotencyKey.length() > 128) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Idempotency-Key must contain between 1 and 128 characters"
+            );
+        }
     }
 
     private TransferCreatedResponse toResponse(TransferRequest transferRequest) {

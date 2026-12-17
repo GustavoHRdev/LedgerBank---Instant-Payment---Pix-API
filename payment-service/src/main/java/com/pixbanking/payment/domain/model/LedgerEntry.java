@@ -25,6 +25,9 @@ public class LedgerEntry {
     @Id
     private UUID id;
 
+    @Column(name = "entry_sequence", nullable = false, insertable = false, updatable = false)
+    private Long entrySequence;
+
     @Column(name = "account_id", nullable = false)
     private UUID accountId;
 
@@ -67,5 +70,9 @@ public class LedgerEntry {
 
     public UUID getId() {
         return id;
+    }
+
+    public Long getEntrySequence() {
+        return entrySequence;
     }
 }

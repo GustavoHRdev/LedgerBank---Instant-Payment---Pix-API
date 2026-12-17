@@ -39,6 +39,8 @@ docker ps
 * `ledgerbank-payment-service`
 * `ledgerbank-postgres`
 * `ledgerbank-rabbitmq`
+* `ledgerbank-prometheus`
+* `ledgerbank-grafana`
 
 ---
 
@@ -88,3 +90,13 @@ http://localhost:8081/swagger-ui.html
 **Payment Service**
 
 http://localhost:8082/swagger-ui.html
+
+**Saldo da conta (Payment Service, dono do ledger)**
+
+http://localhost:8082/accounts/11111111-1111-1111-1111-111111111111/balance
+
+**Observabilidade**
+
+* Prometheus: http://localhost:9090
+* Grafana: http://localhost:3000 (dashboard **LedgerBank — Overview** provisionado; acesso anônimo somente leitura para uso local)
+* Métricas: http://localhost:8081/actuator/prometheus e http://localhost:8082/actuator/prometheus

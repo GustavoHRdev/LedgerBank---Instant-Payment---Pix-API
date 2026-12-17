@@ -20,6 +20,23 @@ spring:
           time_zone: UTC
   flyway:
     enabled: true
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        ledgerbank.transfer.processing.duration: true
 springdoc:
   api-docs:
     path: /api-docs
@@ -37,5 +54,9 @@ app:
     failed-notification-queue: account.notification-sender.failed
     notification-consumer-name: account.notification-sender
     outbox-publish-batch-size: 50
+  operations:
+    processed-message-ttl: ${PROCESSED_MESSAGE_TTL:P30D}
+    processed-message-cleanup-batch-size: ${PROCESSED_MESSAGE_CLEANUP_BATCH_SIZE:1000}
+    processed-message-cleanup-max-batches: ${PROCESSED_MESSAGE_CLEANUP_MAX_BATCHES:10}
 server:
   port: ${SERVER_PORT:8081}
