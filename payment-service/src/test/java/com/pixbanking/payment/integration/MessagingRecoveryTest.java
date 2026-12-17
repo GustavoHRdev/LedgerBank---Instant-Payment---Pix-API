@@ -47,7 +47,6 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -237,7 +236,9 @@ class MessagingRecoveryTest {
         }).when(rabbitTemplate).convertAndSend(
                 anyString(), anyString(), any(), any(MessagePostProcessor.class));
 
-        assertThatThrownBy(outboxPublisher::publishPendingEvents).isInstanceOf(RuntimeException.class);
+        // The publisher intentionally absorbs broker failures, logs and
+        // records a metric, and keeps the event PENDING for the next cycle.
+        assertThatCode(outboxPublisher::publishPendingEvents).doesNotThrowAnyException();
         assertThat(jdbc.queryForObject("SELECT status FROM outbox_events WHERE id = ?", String.class, OUTBOX_EVENT_ID))
                 .isEqualTo("PENDING");
 

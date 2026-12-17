@@ -120,8 +120,10 @@ public class TransferLiquidationService {
         }
 
         boolean selfTransfer = payer.getId().equals(payee.getId());
-        BigDecimal payeeBalance = selfTransfer ? payerBalance : currentBalance(payee.getId());
         BigDecimal payerNewBalance = payerBalance.subtract(amount);
+        // In a self-transfer the credit lands on the same account, so it
+        // must start from the post-debit balance and preserve the total.
+        BigDecimal payeeBalance = selfTransfer ? payerNewBalance : currentBalance(payee.getId());
         BigDecimal payeeNewBalance = payeeBalance.add(amount);
 
         LedgerEntry debitEntry = LedgerEntry.of(
