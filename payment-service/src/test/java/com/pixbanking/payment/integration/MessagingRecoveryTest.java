@@ -168,7 +168,8 @@ class MessagingRecoveryTest {
     void requestWaitsInRabbitWhilePaymentListenerIsUnavailableAndProcessesAfterRecovery() throws Exception {
         String payload = objectMapper.writeValueAsString(requestedEvent());
         rabbitTemplate.send("", REQUEST_QUEUE, persistentMessage(MESSAGE_ID, payload));
-        assertThat(rabbitAdmin.getQueueInfo(REQUEST_QUEUE).getMessageCount()).isEqualTo(1);
+        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(rabbitAdmin.getQueueInfo(REQUEST_QUEUE).getMessageCount()).isEqualTo(1));
 
         listenerRegistry.getListenerContainers().forEach(container -> {
             if (!container.isRunning()) {
