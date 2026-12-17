@@ -1,4 +1,4 @@
-package com.pixbanking.account.dto;
+package com.pixbanking.payment.dto;
 
 import java.math.BigDecimal;
 import java.util.UUID;

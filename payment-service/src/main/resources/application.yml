@@ -28,6 +28,29 @@ spring:
           time_zone: UTC
   flyway:
     enabled: true
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    prometheus:
+      enabled: true
+    health:
+      show-details: never
+      probes:
+        enabled: true
+  prometheus:
+    metrics:
+      export:
+        enabled: true
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        ledgerbank.transfer.processing.duration: true
 springdoc:
   api-docs:
     path: /api-docs
@@ -47,5 +70,9 @@ app:
     pix-requested-dlq-routing-key: pix.transfer.requested.dlq
     consumer-name: payment-service
     outbox-publish-batch-size: 50
+  operations:
+    processed-message-ttl: ${PROCESSED_MESSAGE_TTL:P30D}
+    processed-message-cleanup-batch-size: ${PROCESSED_MESSAGE_CLEANUP_BATCH_SIZE:1000}
+    processed-message-cleanup-max-batches: ${PROCESSED_MESSAGE_CLEANUP_MAX_BATCHES:10}
 server:
   port: ${SERVER_PORT:8082}

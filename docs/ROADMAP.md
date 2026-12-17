@@ -1,8 +1,39 @@
 # Roadmap
 
-Este arquivo registra melhorias planejadas para evoluir o LedgerBank depois da Fase 1. A Fase 1 entrega o fluxo PIX assíncrono com ledger imutável, idempotência, outbox, testes E2E e CI.
+Este arquivo registra o estado das fases do LedgerBank. A Fase 1 entregou o fluxo PIX assíncrono com ledger imutável, idempotência, outbox, testes E2E e CI. A Fase 2 fechou a operação financeira e a observabilidade. QR Code dinâmico e `balance_snapshots` foram movidos explicitamente para a Fase 3: são produto novo/otimização, não requisitos para finalizar o fluxo atual com segurança.
 
-## Fase 2 — Operação financeira e observabilidade
+## Fase 2 — Operação financeira e observabilidade (entregue)
+
+### Concorrência e idempotência
+
+- Intake serializado por `(account_id, idempotency_key)` com `pg_advisory_xact_lock`, mantendo a restrição única como guarda final; payload divergente continua `409`.
+- Liquidação serializada por transferência, com guarda de estados terminais mesmo para evento duplicado com outro `message_id`.
+- Pagador e recebedor travados com `SELECT ... FOR UPDATE` em ordem canônica de UUID; auto-transferência trava a conta uma vez.
+- `entry_sequence` monotônica em `payment_db.ledger_entries` para ordenação determinística do `running_balance`, com backfill por `created_at, id` e default de sequence para inserts manuais.
+- Restrição única em `(transfer_id, entry_type)` como guarda de banco contra efeito financeiro duplicado.
+- Saldo exposto pelo Payment Service (`GET /accounts/{accountId}/balance`), dono do ledger autoritativo; endpoint antigo do Account Service removido.
+
+### Reconciliação do ledger
+
+- Job agendado no Payment Service compara o saldo assinado por `entry_type` (`CREDIT`/`REVERSAL_CREDIT` e `DEBIT`/`REVERSAL_DEBIT`) com o último `running_balance` por `entry_sequence`.
+- Execuções e divergências ficam em `ledger_reconciliation_runs` e `ledger_reconciliation_divergences`, com log estruturado e métricas.
+- O job nunca altera dados financeiros automaticamente.
+- Teste cobre divergência artificial e a trilha auditável.
+
+### `expires_at` em `processed_messages` e job de limpeza
+
+- Coluna `expires_at` nos dois serviços, com backfill de 30 dias para registros existentes.
+- TTL configurável por serviço (`PROCESSED_MESSAGE_TTL`, padrão `P30D`).
+- Job horário de limpeza em lotes configuráveis, com métrica de registros removidos.
+- A guarda de estados terminais preserva a proteção financeira mesmo depois da expiração do registro de mensagem.
+
+### Métricas com Micrometer + Grafana
+
+- Spring Boot Actuator + Micrometer/Prometheus nos dois serviços, expondo apenas `health`, `info`, `metrics` e `prometheus`.
+- Métricas de intake, liquidação, duração de processamento, outbox, limpeza de mensagens e reconciliação.
+- Prometheus e Grafana no `docker-compose.yml`, com datasource e dashboard **LedgerBank — Overview** provisionados.
+
+## Fase 3 — Produto e otimização (futuro)
 
 ### QR Code dinâmico com `fund_reservations` e expiração
 
@@ -20,48 +51,6 @@ Critério de aceite:
 - Reserva expirada libera o saldo.
 - Duas reservas concorrentes não podem consumir o mesmo saldo.
 
-### Reconciliação do ledger
+### `balance_snapshots`
 
-Objetivo: detectar inconsistências contábeis automaticamente.
-
-Escopo previsto:
-- Criar job para `payment_db` que soma créditos e subtrai débitos, considerando `entry_type` (`CREDIT`/`REVERSAL_CREDIT` e `DEBIT`/`REVERSAL_DEBIT`).
-- Comparar o saldo calculado com o último `running_balance` de cada conta.
-- Registrar divergências em tabela de auditoria ou log estruturado.
-- Expor métrica ou alerta para divergência encontrada.
-
-Critério de aceite:
-- Job identifica divergência artificial em teste.
-- Job não altera dados financeiros automaticamente.
-- Toda divergência gera trilha auditável.
-
-### `expires_at` em `processed_messages` e job de limpeza
-
-Objetivo: controlar crescimento da tabela de idempotência de mensagens consumidas.
-
-Escopo previsto:
-- Adicionar coluna `expires_at` em `processed_messages`.
-- Definir TTL por configuração.
-- Criar job de limpeza em lote.
-- Preservar proteção contra duplicidade dentro da janela de retenção.
-
-Critério de aceite:
-- Mensagens antigas são removidas sem afetar mensagens recentes.
-- O job é idempotente e seguro para execução recorrente.
-- Retenção é configurável por serviço.
-
-### Métricas com Micrometer + Grafana
-
-Objetivo: tornar o comportamento do sistema observável em ambiente local e CI/CD.
-
-Escopo previsto:
-- Adicionar Spring Boot Actuator e Micrometer.
-- Expor métricas de transferências por status.
-- Medir publicação de outbox, consumo RabbitMQ e falhas de liquidação.
-- Adicionar Prometheus e Grafana ao `docker-compose.yml`.
-- Criar dashboard inicial para throughput, erros e latência.
-
-Critério de aceite:
-- `/actuator/prometheus` expõe métricas dos serviços.
-- Grafana sobe localmente com dashboard provisionado.
-- Falhas em workers aparecem como métrica/alerta.
+Objetivo: otimizar a leitura de saldo em contas com histórico muito longo sem abandonar o ledger imutável. Hoje a leitura comum usa o último `running_balance` por `entry_sequence`; snapshots só se justificam se medições mostrarem custo relevante de reconciliação/consulta histórica.

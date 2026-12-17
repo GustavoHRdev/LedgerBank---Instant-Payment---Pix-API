@@ -5,5 +5,9 @@ public enum TransferStatus {
     PROCESSING,
     COMPLETED,
     FAILED,
-    REVERSED
+    REVERSED;
+
+    public boolean isTerminal() {
+        return this == COMPLETED || this == FAILED || this == REVERSED;
+    }
 }

@@ -23,7 +23,7 @@ Este projeto foi construído para demonstrar como um sistema financeiro real fun
 - Mensagens podem ser entregues novamente; o processamento idempotente protege os efeitos financeiros
 - Falhas são cidadãos de primeira classe — estados explícitos e DLQ
 
-O fluxo aceita redelivery e não promete entrega única. No Payment Service, a verificação de `message_id`, a restrição única em `processed_messages` e a liquidação na mesma transação protegem os efeitos financeiros contra processamento repetido.
+O fluxo aceita redelivery e não promete entrega única. No Payment Service, a verificação de `message_id`, a restrição única em `processed_messages`, o lock por transferência e a guarda de estados terminais protegem os efeitos financeiros contra processamento repetido — inclusive quando um evento duplicado chega com outro `message_id`.
 
 ---
 
@@ -85,9 +85,9 @@ O fluxo aceita redelivery e não promete entrega única. No Payment Service, a v
 
 ### Ledger da liquidação e saldo da conta
 
-`accounts` não armazena uma coluna de saldo. O Payment Service mantém o histórico financeiro em `payment_db.ledger_entries`, que inclui `running_balance` em cada lançamento. A leitura do saldo usa o último `running_balance`; se não houver lançamentos, o serviço calcula o saldo a partir dos tipos `CREDIT`, `DEBIT`, `REVERSAL_CREDIT` e `REVERSAL_DEBIT`.
+`accounts` não armazena uma coluna de saldo. O Payment Service mantém o histórico financeiro em `payment_db.ledger_entries`, que inclui `running_balance` em cada lançamento e uma `entry_sequence` monotônica para ordenação determinística (timestamps podem empatar dentro da mesma transação). A leitura do saldo usa o último `running_balance` por `entry_sequence`; se não houver lançamentos, o serviço calcula o saldo a partir dos tipos `CREDIT`, `DEBIT`, `REVERSAL_CREDIT` e `REVERSAL_DEBIT`.
 
-O Account Service possui outra tabela `ledger_entries` em `account_db`, com `transfer_request_id`, `currency` e sem `running_balance`. A tabela do Account Service não é onde o Payment Service grava os lançamentos da liquidação.
+Como o Payment Service é o dono do ledger autoritativo, o saldo é exposto por ele em `GET http://localhost:8082/accounts/{accountId}/balance`. O Account Service possui uma tabela legada `ledger_entries` em `account_db`, que não recebe os lançamentos da liquidação; o antigo endpoint de saldo do Account Service foi removido para não retornar um valor sabidamente errado.
 
 ```sql
 -- ❌ O que a maioria faz
@@ -103,7 +103,7 @@ VALUES
      'DEBIT', 150.0000, 850.0000, now());
 ```
 
-Com saldo mutável em `accounts`, duas transferências simultâneas poderiam ler `1000.00`, subtrair `150.00` e gravar ambas `850.00`. O Payment Service bloqueia a conta pagadora com `SELECT ... FOR UPDATE` durante o cálculo e a gravação dos lançamentos.
+Com saldo mutável em `accounts`, duas transferências simultâneas poderiam ler `1000.00`, subtrair `150.00` e gravar ambas `850.00`. O Payment Service bloqueia pagador e recebedor com `SELECT ... FOR UPDATE`, sempre em ordem canônica de UUID para evitar deadlock entre transferências em direções opostas (uma auto-transferência trava a conta uma única vez). Assim, créditos concorrentes para o mesmo recebedor também mantêm o `running_balance` consistente. Uma restrição única em `(transfer_id, entry_type)` é a última guarda no banco contra efeito financeiro duplicado.
 
 O histórico do Payment Service registra valores positivos e o tipo do lançamento; o cálculo do saldo soma créditos e subtrai débitos. `running_balance` é um saldo acumulado persistido por lançamento, não uma coluna da tabela `accounts`.
 
@@ -138,7 +138,7 @@ O envio ao RabbitMQ e a atualização do estado da Outbox não formam uma transa
 
 ### Idempotência da solicitação
 
-`idempotency_records` associa a chave, o hash do payload e a transferência criada. O serviço consulta a tabela antes de criar a transferência; a restrição única em `(account_id, idempotency_key)` impede registros duplicados. A implementação atual não usa `INSERT ... ON CONFLICT DO NOTHING`: duas primeiras solicitações concorrentes com a mesma chave podem disputar a restrição única, e o comportamento dessa corrida não está coberto por um teste de integração.
+`idempotency_records` associa a chave, o hash do payload e a transferência criada. Antes do check-and-create, o serviço adquire um `pg_advisory_xact_lock` derivado de `(account_id, idempotency_key)`: requisições simultâneas com a mesma chave são serializadas, a primeira cria transferência + outbox + registro de idempotência e as demais observam o registro commitado e retornam a mesma transferência. Payload diferente com a mesma chave continua retornando `409`. A restrição única em `(account_id, idempotency_key)` permanece como guarda final no banco, e a corrida é coberta por teste de integração com requisições HTTP concorrentes.
 
 ### Estados de transação
 
@@ -149,6 +149,8 @@ PENDING ──▶ PROCESSING ──▶ COMPLETED
 ```
 
 `FAILED` e `REVERSED` são estados diferentes por uma razão contábil: `FAILED` significa que nenhuma entrada foi feita no ledger. `REVERSED` significa que há um `DEBIT` e um `REVERSAL_CREDIT` registrados — o efeito econômico é zero, mas a trilha existe.
+
+`COMPLETED`, `FAILED` e `REVERSED` são terminais: um evento duplicado para uma transferência terminal não liquida de novo nem emite outro evento de conclusão/falha, mesmo com `message_id` diferente ou depois que o registro em `processed_messages` expirou.
 
 ---
 
@@ -163,6 +165,7 @@ PENDING ──▶ PROCESSING ──▶ COMPLETED
 | Fila | RabbitMQ 3.13 | Direct exchanges, filas duráveis, DLQ e management UI |
 | Migrations | Flyway | Histórico versionado, sem surpresa entre ambientes |
 | Testes | Testcontainers + Awaitility | PostgreSQL e RabbitMQ em containers; recuperação também usa injeção de falha |
+| Observabilidade | Actuator + Micrometer + Prometheus + Grafana | Métricas de intake, liquidação, outbox, reconciliação e HTTP com dashboard provisionado |
 | Container | Docker + Docker Compose | Stack completa com um comando |
 
 ---
@@ -189,8 +192,10 @@ payment-service | Started PaymentServiceApplication
 ```
 
 Documentação interativa da API:
-- Swagger UI: `http://localhost:8081/swagger-ui.html`
-- OpenAPI JSON: `http://localhost:8081/api-docs`
+- Account Service Swagger UI: `http://localhost:8081/swagger-ui.html`
+- Account Service OpenAPI JSON: `http://localhost:8081/api-docs`
+- Payment Service Swagger UI: `http://localhost:8082/swagger-ui.html`
+- Observabilidade: Prometheus em `http://localhost:9090` e Grafana em `http://localhost:3000` (dashboard **LedgerBank — Overview** provisionado; acesso anônimo somente leitura para uso local)
 
 ### Swagger UI
 
@@ -245,7 +250,7 @@ Após ~3 segundos:
 
 ```bash
 docker compose exec postgres psql -U pixuser -d payment_db \
-  -c "SELECT account_id, entry_type, amount, running_balance FROM ledger_entries ORDER BY created_at;"
+  -c "SELECT entry_sequence, account_id, entry_type, amount, running_balance FROM ledger_entries ORDER BY entry_sequence;"
 ```
 
 ```
@@ -270,7 +275,18 @@ docker compose exec postgres psql -U pixuser -d payment_db \
 # count = 3
 ```
 
-### 5. Saldo insuficiente
+### 5. Consultar saldo (Payment Service, dono do ledger)
+
+```bash
+curl http://localhost:8082/accounts/11111111-1111-1111-1111-111111111111/balance
+curl http://localhost:8082/accounts/22222222-2222-2222-2222-222222222222/balance
+```
+
+```json
+{ "accountId": "11111111-1111-1111-1111-111111111111", "balance": 850.0000, "currency": "BRL" }
+```
+
+### 6. Saldo insuficiente
 
 ```bash
 curl -X POST http://localhost:8081/pix/transfers \
@@ -311,18 +327,14 @@ mvn -f account-service/pom.xml test
 mvn -f payment-service/pom.xml test
 ```
 
-Resultados da execução local de `mvn test` em cada módulo, em 25 nov 2026:
-
-| Módulo | Resultado |
-|---|---|
-| `account-service` | 3 testes, 0 falhas, 0 erros, 0 ignorados |
-| `payment-service` | 4 testes, 0 falhas, 0 erros, 0 ignorados |
-
 Os testes de integração do Account Service sobem PostgreSQL, RabbitMQ e o `payment-service` em containers Testcontainers para exercitar o fluxo E2E de transferência.
 
 Os testes de integração do Payment Service utilizam PostgreSQL 16 e RabbitMQ via Testcontainers.
 
+- `ConcurrentTransferIntakeTest` dispara requisições HTTP simultâneas com a mesma `Idempotency-Key` e payload e valida uma única transferência/outbox/ledger, além de `409` para payload divergente.
 - `ConcurrentMessageIdempotencyTest` valida duas chamadas concorrentes com o mesmo `message_id`; apenas uma persiste débito, crédito, evento de conclusão e registro em `processed_messages`.
+- `LiquidationConcurrencyTest` valida créditos concorrentes para o mesmo recebedor, duplicidade de eventos terminais com `message_id` diferente e auto-transferência.
+- `PaymentOperationsTest` valida o endpoint de saldo por `entry_sequence`, a reconciliação com divergência artificial e a limpeza de `processed_messages` expiradas.
 - `MessagingRecoveryTest` deixa uma mensagem na fila com o listener parado e depois o inicia; simula a janela após commit e antes do ACK usando `basicGet` sem confirmação, chama o orquestrador e fecha o canal para provocar redelivery; também injeta falha de conexão no `RabbitTemplate` para verificar a recuperação da publicação da Outbox.
 
 No cenário de indisponibilidade do broker, a exceção é injetada no cliente de publicação; o container RabbitMQ não é interrompido. Os resultados cobrem esses cenários específicos, não todos os modos de falha e recuperação possíveis.
@@ -351,8 +363,13 @@ No cenário de indisponibilidade do broker, a exceção é injetada no cliente d
 │
 ├── docker-compose.yml      # stack completa local
 └── docker/
-    └── postgres/
-        └── init-multiple-dbs.sh
+    ├── postgres/
+    │   └── init-multiple-dbs.sh
+    ├── prometheus/
+    │   └── prometheus.yml
+    └── grafana/
+        ├── provisioning/
+        └── dashboards/
 ```
 
 ---
@@ -370,14 +387,19 @@ Painel de administração: `http://localhost:15672` (pixuser/pixpass)
 
 ---
 
-## Próximas evoluções (fase 2)
+## Operação e observabilidade
+
+- **Reconciliação do ledger:** job agendado no Payment Service (padrão: primeira execução após 1h, depois a cada 6h; configurável por `app.operations.ledger-reconciliation-initial-delay` e `app.operations.ledger-reconciliation-delay`) compara, por conta, o saldo assinado por `entry_type` com o último `running_balance` por `entry_sequence`. Divergências são gravadas em `ledger_reconciliation_runs`/`ledger_reconciliation_divergences`, emitidas em log estruturado e em métricas; nenhum dado financeiro é corrigido automaticamente.
+- **Retenção de `processed_messages`:** cada registro nasce com `expires_at = processed_at + TTL` (padrão `P30D`, configurável por `PROCESSED_MESSAGE_TTL`/`app.operations.processed-message-ttl` em cada serviço) e um job horário remove expirados em lotes (`PROCESSED_MESSAGE_CLEANUP_BATCH_SIZE`, padrão 1000; `PROCESSED_MESSAGE_CLEANUP_MAX_BATCHES`, padrão 10). A guarda de estados terminais continua protegendo transferências mesmo após a expiração do registro de mensagem.
+- **Métricas:** os dois serviços expõem apenas `health`, `info`, `metrics` e `prometheus` no Actuator. Há contadores de intake (`ledgerbank_transfer_requests_total`), liquidação (`ledgerbank_liquidation_total`), processamento/duração, outbox, limpeza de mensagens e reconciliação. O Compose sobe Prometheus e Grafana com o dashboard **LedgerBank — Overview** provisionado.
+
+> Antes de aplicar a migration `V3` do Payment Service em um banco com dados existentes, verifique se há duplicidades em `(transfer_id, entry_type)` em `ledger_entries`: a nova restrição única falhará se já existirem efeitos duplicados, o que deve ser investigado como divergência contábil em vez de apagado automaticamente.
+
+## Próximas evoluções (fase 3)
 
 Roadmap detalhado: [`docs/ROADMAP.md`](docs/ROADMAP.md)
 
 | Melhoria | Objetivo | Impacto técnico |
 |---|---|---|
 | QR Code dinâmico com `fund_reservations` e expiração | Criar cobranças PIX temporárias com reserva de saldo antes da liquidação | Evita overbooking de saldo e aproxima o fluxo de cobrança do mundo real |
-| Reconciliação do ledger em `payment_db` | Job que compara o saldo assinado por `entry_type` com o último `running_balance` | Detecta divergências contábeis sem alterar dados automaticamente |
-| `expires_at` em `processed_messages` + job de limpeza | Controlar crescimento da tabela de mensagens processadas | Mantém idempotência dentro da janela de retenção sem crescimento infinito |
-| Métricas com Micrometer + Grafana | Expor throughput, falhas, latência e saúde dos workers | Dá visibilidade operacional para debugging e demonstração técnica |
-| `balance_snapshots` | Otimizar leitura de saldo em contas com histórico longo | Reduz custo de consulta sem abandonar ledger imutável |
+| `balance_snapshots` | Otimizar leitura de saldo em contas com histórico longo | Reduz custo de consulta sem abandonar ledger imutável; hoje o último `running_balance` por `entry_sequence` já evita somar o histórico na leitura comum |

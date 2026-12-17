@@ -5,6 +5,7 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -24,17 +25,28 @@ public class ProcessedMessage {
     @Column(name = "processed_at", nullable = false, updatable = false)
     private Instant processedAt;
 
+    @Column(name = "expires_at", nullable = false, updatable = false)
+    private Instant expiresAt;
+
     protected ProcessedMessage() {
     }
 
-    public static ProcessedMessage of(String messageId, String consumerName) {
-        return new ProcessedMessage(UUID.randomUUID(), messageId, consumerName, Instant.now());
+    public static ProcessedMessage of(String messageId, String consumerName, Duration ttl) {
+        Instant now = Instant.now();
+        return new ProcessedMessage(UUID.randomUUID(), messageId, consumerName, now, now.plus(ttl));
     }
 
-    public ProcessedMessage(UUID id, String messageId, String consumerName, Instant processedAt) {
+    public ProcessedMessage(
+            UUID id,
+            String messageId,
+            String consumerName,
+            Instant processedAt,
+            Instant expiresAt
+    ) {
         this.id = id;
         this.messageId = messageId;
         this.consumerName = consumerName;
         this.processedAt = processedAt;
+        this.expiresAt = expiresAt;
     }
 }
